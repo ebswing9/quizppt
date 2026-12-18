@@ -7,7 +7,15 @@
 <link rel="stylesheet" href="style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="config.js"></script>
+<style>
+  .excel-bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 12px; }
+  .excel-modal { position: fixed; inset: 0; background: rgba(36,27,61,0.35); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 100; }
+  .excel-modal .card { width: 100%; max-width: 440px; max-height: 80vh; overflow-y: auto; }
+  .excel-modal p { line-height: 1.6; white-space: pre-line; word-break: keep-all; overflow-wrap: break-word; }
+  .excel-modal-btns { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 18px; }
+</style>
 </head>
 <body>
 
@@ -107,12 +115,27 @@
       <label class="field-label">세트 제목</label>
       <input type="text" id="set-title" placeholder="예: 1단원 형성평가">
 
+      <div class="excel-bar">
+        <button class="btn-ghost btn-sm" id="btn-excel-download"></button>
+        <button class="btn-ghost btn-sm" id="btn-excel-upload">📤 엑셀 업로드</button>
+        <input type="file" id="excel-file" accept=".xlsx,.xls" class="hidden">
+      </div>
+
       <div id="questions-wrap"></div>
 
       <button class="btn-ghost btn-block" style="margin-top:16px;" id="btn-add-question">+ 문제 추가</button>
       <button class="btn-mint btn-block" style="margin-top:10px;" id="btn-save-set-bottom">저장</button>
     </div>
     </div> <!-- /tab-sets -->
+  </div>
+</div>
+
+<!-- 엑셀 업로드 확인 / 오류 안내 창 -->
+<div id="excel-modal" class="excel-modal hidden">
+  <div class="card">
+    <h3 style="margin-top:0;" id="excel-modal-title"></h3>
+    <p id="excel-modal-text"></p>
+    <div class="excel-modal-btns" id="excel-modal-btns"></div>
   </div>
 </div>
 
@@ -499,6 +522,7 @@ function normalizeQuestion(q) {
 }
 
 function renderEditor() {
+  document.getElementById("btn-excel-download").innerText = editingQuestions.length ? "📥 엑셀 다운로드" : "📥 엑셀 양식 받기";
   const wrap = document.getElementById("questions-wrap");
   wrap.innerHTML = "";
   editingQuestions.forEach((q, idx) => {
@@ -825,6 +849,206 @@ async function saveSet() {
     alert("저장 실패: " + res.error);
   }
 }
+
+// ---------- 엑셀 다운로드 / 업로드 ----------
+const XL_ITEM_COLS = 8;   // 기본 항목 열 수 (객관식 보기가 더 많으면 자동으로 늘어남)
+
+// 연결형·분류의 구분 기호 | — 내용에 | 가 들어 있으면 \| 로 바꿔 저장
+const xlJoin = parts => parts.map(s => String(s).replace(/\|/g, "\\|")).join("|");
+const xlSplit = text => String(text).split(/(?<!\\)\|/).map(s => s.replace(/\\\|/g, "|").trim());
+
+// 에디터의 문제 1개 → 엑셀 한 줄
+function xlRow(q, itemCols) {
+  let answer = "", items = [];
+  if (q.type === "ox") answer = q.answer || "O";
+  else if (q.type === "mcq") {
+    items = q.choices;
+    answer = q.choices[q.correctIndex] ? String(q.correctIndex + 1) : "";
+  }
+  else if (q.type === "short") answer = q.answer || "";
+  else if (q.type === "order") items = q.items.filter(s => s.trim());
+  else if (q.type === "match") items = q.pairs.filter(p => p.left.trim() || p.right.trim()).map(p => xlJoin([p.left, p.right]));
+  else if (q.type === "sort") items = q.groups.filter(g => g.name.trim() || groupItems(g).length).map(g => xlJoin([g.name, ...groupItems(g)]));
+  const short = q.type === "short";
+  return [
+    TYPE_LABEL[q.type], q.question || "", answer,
+    ...Array.from({ length: itemCols }, (_, i) => items[i] || ""),
+    short ? q.altAnswers || "" : "", short ? q.hint || "" : "", q.explanation || "", q.image || ""
+  ];
+}
+
+function xlHeader(itemCols) {
+  return ["유형", "문제", "정답", ...Array.from({ length: itemCols }, (_, i) => `항목${i + 1}`), "인정답안", "힌트", "해설", "이미지주소"];
+}
+
+function xlSheet(rows, itemCols) {
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws["!cols"] = [{ wch: 12 }, { wch: 45 }, { wch: 14 }, ...Array(itemCols).fill({ wch: 16 }), { wch: 16 }, { wch: 20 }, { wch: 30 }, { wch: 20 }];
+  return ws;
+}
+
+function downloadExcel() {
+  if (typeof XLSX === "undefined") { alert("엑셀 기능을 불러오지 못했어요. 네트워크를 확인하고 새로고침해주세요."); return; }
+  const itemCols = Math.max(XL_ITEM_COLS, ...editingQuestions.map(q => q.type === "mcq" ? q.choices.length : 0));
+  const header = xlHeader(itemCols);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, xlSheet([header, ...editingQuestions.map(q => xlRow(q, itemCols))], itemCols), "문제");
+
+  // 작성 방법 시트 (예시는 업로드되지 않음)
+  const example = o => normalizeQuestion({ question: "", answer: "", explanation: "", ...o });
+  const examples = [
+    example({ type: "ox", question: "지구는 태양 주위를 돈다.", answer: "O" }),
+    example({ type: "mcq", question: "우리나라의 수도는?", choices: ["부산", "서울", "인천"], correctIndex: 1 }),
+    example({ type: "short", question: "세종대왕이 만든 글자는?", answer: "훈민정음", altAnswers: "한글", hint: "백성을 가르치는 바른 소리" }),
+    example({ type: "blank", question: "광합성은 [엽록체]에서 일어난다." }),
+    example({ type: "order", question: "작은 것부터 순서대로 놓으세요.", items: ["세포", "조직", "기관"] }),
+    example({ type: "match", question: "나라와 수도를 연결하세요.", pairs: [{ left: "일본", right: "도쿄" }, { left: "프랑스", right: "파리" }] }),
+    example({ type: "sort", question: "알맞게 분류하세요.", groups: [{ name: "포유류", items: ["고래", "박쥐"] }, { name: "조류", items: ["펭귄", "타조"] }] })
+  ];
+  const guide = [
+    ["'문제' 시트에 한 줄에 한 문제씩 적어주세요. 첫 줄(열 이름)은 바꾸지 마세요."],
+    ["유형: OX, 객관식, 주관식, 연결형, 순서 맞추기, 분류, 빈칸"],
+    ["정답: OX는 O 또는 X / 객관식은 정답 보기의 번호 / 주관식은 모범 답안 / 나머지는 비워두기"],
+    ["항목: 객관식은 보기, 순서 맞추기는 정답 순서대로 한 칸에 하나씩"],
+    [`연결형: 한 칸에 '왼쪽|오른쪽' (최대 ${MAX_PAIRS}짝)`],
+    [`분류: 한 칸에 '분류이름|항목|항목' (분류 ${MAX_GROUPS}개, 항목 전체 ${MAX_SORT_ITEMS}개까지)`],
+    [`순서 맞추기는 최대 ${MAX_ORDER}개 / 빈칸은 문제 칸에서 가릴 부분을 [대괄호]로 표시`],
+    ["이미지: 새 이미지는 업로드한 뒤 에디터에서 첨부하세요. 이미지주소 칸을 지우면 이미지가 빠져요."],
+    ["1/2, 3-1 같은 내용은 엑셀이 날짜로 바꿀 수 있어요. 앞에 작은따옴표(')를 붙여 적어주세요."],
+    [],
+    ["▼ 작성 예시"],
+    xlHeader(XL_ITEM_COLS),
+    ...examples.map(q => xlRow(q, XL_ITEM_COLS))
+  ];
+  const guideSheet = xlSheet(guide, XL_ITEM_COLS);
+  guideSheet["!cols"][0] = { wch: 14 };
+  XLSX.utils.book_append_sheet(wb, guideSheet, "작성 방법");
+
+  const title = document.getElementById("set-title").value.trim().replace(/[\\/:*?"<>|]/g, "_");
+  XLSX.writeFile(wb, editingQuestions.length ? `${title || "퀴즈"}_문제.xlsx` : "퀴즈_양식.xlsx");
+}
+
+// 엑셀 한 줄 → 에디터의 문제. 잘못된 곳이 있으면 오류 문구를 던짐
+function xlQuestion(cell, items) {
+  const typeKey = cell("유형").replace(/\s/g, "").toUpperCase();
+  const type = TYPE_ORDER.find(t => TYPE_LABEL[t].replace(/\s/g, "").toUpperCase() === typeKey);
+  if (!type) throw typeKey ? `'${cell("유형")}'은(는) 없는 유형이에요.` : "유형이 비어 있어요.";
+
+  const q = { type, question: cell("문제"), answer: "", altAnswers: "", hint: "", explanation: cell("해설"), image: cell("이미지주소"), collapsed: true };
+  if (q.image && !/^(https?:\/\/|data:image\/)[^\s"'<>]+$/i.test(q.image)) throw "이미지주소가 올바르지 않아요.";
+  const answer = cell("정답");
+  const filled = items.filter(Boolean);
+
+  if (type === "ox") {
+    const a = answer.toUpperCase().replace("○", "O").replace("×", "X");
+    if (a !== "O" && a !== "X") throw "OX의 정답은 O 또는 X로 적어주세요.";
+    q.answer = a;
+  } else if (type === "mcq") {
+    const choices = items.slice();
+    while (choices.length && !choices[choices.length - 1]) choices.pop();
+    if (choices.filter(Boolean).length < 2) throw "객관식은 보기를 2개 이상 적어주세요.";
+    const m = /^(\d+)\s*번?$/.exec(answer), n = m ? Number(m[1]) : 0;
+    if (!choices[n - 1]) throw "객관식의 정답은 보기 번호(항목1이면 1)로 적어주세요.";
+    q.choices = choices;
+    q.correctIndex = n - 1;
+    q.answer = choices[n - 1];
+  } else if (type === "short") {
+    q.answer = answer;
+    q.altAnswers = cell("인정답안");
+    q.hint = cell("힌트");
+  } else if (type === "order") {
+    if (filled.length > MAX_ORDER) throw `순서 맞추기 항목은 ${MAX_ORDER}개까지 가능해요.`;
+    q.items = filled;
+  } else if (type === "match") {
+    q.pairs = filled.map(t => {
+      const p = xlSplit(t);
+      if (p.length !== 2 || !p[0] || !p[1]) throw `'${t}'은(는) '왼쪽|오른쪽' 형식이 아니에요.`;
+      return { left: p[0], right: p[1] };
+    });
+    if (q.pairs.length > MAX_PAIRS) throw `연결형 짝은 ${MAX_PAIRS}개까지 가능해요.`;
+    if (q.pairs.length < 2) throw "연결형은 짝을 2개 이상 입력해주세요.";
+  } else if (type === "sort") {
+    q.groups = filled.map(t => {
+      const [name, ...rest] = xlSplit(t);
+      return { name, items: rest.filter(Boolean) };
+    });
+    if (q.groups.length < 2 || q.groups.length > MAX_GROUPS) throw `분류는 2~${MAX_GROUPS}개를 '분류이름|항목|항목' 형식으로 적어주세요.`;
+  }
+
+  const full = normalizeQuestion(q);
+  const err = validateQuestion(full);   // 저장할 때와 같은 검사
+  if (err) throw err;
+  return full;
+}
+
+// 파일 전체 읽기 → { questions, errors }
+function xlParse(data) {
+  const wb = XLSX.read(data, { type: "array" });
+  const ws = wb.Sheets["문제"] || wb.Sheets[wb.SheetNames[0]];
+  // 빈 줄도 그대로 읽어야 오류 안내의 행 번호가 엑셀과 일치함
+  const range = XLSX.utils.decode_range(ws["!ref"] || "A1");
+  range.s = { r: 0, c: 0 };
+  const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "", blankrows: true, range })
+    .map(r => r.map(v => String(v).replace(/_x000D_/g, "").replace(/\r/g, "").trim()));
+  const header = (rows[0] || []).map(h => h.replace(/\s/g, ""));
+  if (!header.includes("유형") || !header.includes("문제")) return { questions: [], errors: ["첫 줄에서 '유형', '문제' 열을 찾지 못했어요. 양식을 받아서 작성해주세요."] };
+  const itemIdx = header.map((h, i) => [/^항목(\d+)$/.exec(h), i]).filter(([m]) => m).sort((a, b) => a[0][1] - b[0][1]).map(([, i]) => i);
+
+  const questions = [], errors = [];
+  rows.slice(1).forEach((row, i) => {
+    if (row.every(v => !v)) return;   // 빈 줄은 건너뜀
+    const cell = name => row[header.indexOf(name)] || "";
+    try { questions.push(xlQuestion(cell, itemIdx.map(c => row[c] || ""))); }
+    catch (e) { errors.push(`${i + 2}행: ${typeof e === "string" ? e : e.message}`); }
+  });
+  return { questions, errors };
+}
+
+function showExcelModal(title, text, buttons) {
+  const modal = document.getElementById("excel-modal");
+  const btns = document.getElementById("excel-modal-btns");
+  document.getElementById("excel-modal-title").innerText = title;
+  document.getElementById("excel-modal-text").innerText = text;
+  btns.innerHTML = "";
+  buttons.forEach(([label, cls, action]) => {
+    const b = document.createElement("button");
+    b.className = cls + " btn-sm";
+    b.innerText = label;
+    b.addEventListener("click", () => { modal.classList.add("hidden"); if (action) action(); });
+    btns.appendChild(b);
+  });
+  modal.classList.remove("hidden");
+}
+
+function applyExcel(questions, replace) {
+  editingQuestions.forEach(q => q.collapsed = true);
+  editingQuestions = replace ? questions : editingQuestions.concat(questions);
+  renderEditor();
+}
+
+async function uploadExcel(e) {
+  const file = e.target.files[0];
+  e.target.value = "";   // 같은 파일을 고쳐서 다시 올릴 수 있게 비움
+  if (!file) return;
+  if (typeof XLSX === "undefined") { alert("엑셀 기능을 불러오지 못했어요. 네트워크를 확인하고 새로고침해주세요."); return; }
+
+  let result;
+  try { result = xlParse(await file.arrayBuffer()); }
+  catch (err) { alert("엑셀 파일을 읽지 못했어요: " + err.message); return; }
+
+  const { questions, errors } = result;
+  const close = ["닫기", "btn-ghost"];
+  if (errors.length) { showExcelModal("고칠 곳이 있어요", "아래 내용을 고친 뒤 다시 올려주세요. 아직 아무것도 바뀌지 않았어요.\n\n" + errors.join("\n"), [close]); return; }
+  if (!questions.length) { showExcelModal("문제가 없어요", "'문제' 시트에 작성한 문제가 없어요.", [close]); return; }
+  if (!editingQuestions.length) { applyExcel(questions, true); showExcelModal("불러왔어요", `${questions.length}문제를 불러왔어요. 확인한 뒤 저장을 눌러주세요.`, [["확인", "btn-primary"]]); return; }
+  showExcelModal("어떻게 넣을까요?",
+    `지금 ${editingQuestions.length}문제, 엑셀에는 ${questions.length}문제가 있어요.\n\n교체: 지금 문제를 지우고 엑셀 내용으로 바꿔요.\n추가: 지금 문제 뒤에 이어 붙여요.\n\n저장을 누르기 전에는 원래 세트가 바뀌지 않아요.`,
+    [["취소", "btn-ghost"], ["뒤에 추가", "btn-ghost", () => applyExcel(questions, false)], ["기존 문제 교체", "btn-primary", () => applyExcel(questions, true)]]);
+}
+
+document.getElementById("btn-excel-download").addEventListener("click", downloadExcel);
+document.getElementById("btn-excel-upload").addEventListener("click", () => document.getElementById("excel-file").click());
+document.getElementById("excel-file").addEventListener("change", uploadExcel);
 
 // ---------- PPTX 내보내기 (배경 포함, 고정 16:9 캡처) ----------
 function questionCaptureHtml(q, revealed) {
